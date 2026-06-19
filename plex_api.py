@@ -23,6 +23,16 @@ WATCHLIST_REST_PAGE_SIZE = 100
 CLIENT_IDENTIFIER = "watchlist-cleanarr"
 HOME_USER_SWITCH_RETRIES = 3
 HOME_USER_SWITCH_RETRY_DELAY_SEC = 2.0
+PLEX_CONNECTION_RETRIES = 3
+PLEX_CONNECTION_RETRY_DELAY_SEC = 2.0
+
+CONNECTION_ERRORS = (
+    requests.ConnectionError,
+    requests.Timeout,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+)
 
 WATCHLIST_GRAPHQL = """
 query GetWatchlistHub($uuid: ID!, $first: PaginationInt!, $after: String) {
@@ -108,7 +118,18 @@ class PlexApiClient:
         response.raise_for_status()
         return response.json()["user"]
 
-    def get_machine_identifier(self, plex_url: str) -> str:
+    def reset_session(self) -> None:
+        """Drop cached HTTP state so the next Plex API call opens a fresh connection."""
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        self._session = requests.Session()
+        self._session.headers.update(self._default_headers())
+        self._admin_account = None
+        self._home_user_token_cache.clear()
+
+    def _get_machine_identifier_local(self, plex_url: str) -> str:
         from plexapi.server import PlexServer
 
         server = PlexServer(plex_url.rstrip("/"), self.token, timeout=self.timeout)
@@ -116,6 +137,9 @@ class PlexApiClient:
         if not machine_id:
             raise ValueError("Plex server response did not include machineIdentifier")
         return machine_id
+
+    def get_machine_identifier(self, plex_url: str) -> str:
+        return self._get_machine_identifier_local(plex_url)
 
     def discover_server_users(
         self,

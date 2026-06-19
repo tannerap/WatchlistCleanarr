@@ -264,6 +264,7 @@ Can be triggered manually via **Actions → Docker Build and Publish → Run wor
 ## Reliability
 
 - Webhooks return **immediately** (`status: accepted`) and run Plex watchlist cleanup in the background so Radarr/Sonarr and tools like Maintainerr are not blocked by slow Plex API calls
+- If `PLEX_URL` is temporarily unreachable (container start order, stale HTTP session), WatchlistCleanarr retries the **local** Plex URL automatically and clears cached connections — no container restart required
 - Background results are logged (`removedFromWatchlists=…` or error details)
 - API and network errors are logged to the console
 - The container does **not** exit on errors
