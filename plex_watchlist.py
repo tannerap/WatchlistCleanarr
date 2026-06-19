@@ -8,12 +8,14 @@ import re
 import time
 
 import requests
-from plexapi.server import PlexServer
 
 from config_store import load_user_tokens
-from plex_api import PlexApiClient, ServerUser, WatchlistItem
+from plex_api import CONNECTION_ERRORS, PlexApiClient, ServerUser, WatchlistItem
 
 logger = logging.getLogger(__name__)
+
+PLEX_CONNECTION_RETRIES = 3
+PLEX_CONNECTION_RETRY_DELAY_SEC = 2.0
 
 RADARR_DELETE_EVENTS = {"MovieDelete", "MovieDeleted", "movieDelete", "movieDeleted"}
 RADARR_FILE_DELETE_EVENTS = {
@@ -58,17 +60,51 @@ class PlexWatchlistService:
         self._machine_id: str | None = None
         self._server_users_cache: tuple[float, list[ServerUser]] | None = None
 
+    def reset_connection(self) -> None:
+        """Clear cached Plex state and HTTP sessions after a connection failure."""
+        self._machine_id = None
+        self._server_users_cache = None
+        self._client.reset_session()
+
+    def _with_connection_retry(self, action: str, operation):
+        last_exc: Exception | None = None
+        for attempt in range(1, PLEX_CONNECTION_RETRIES + 1):
+            try:
+                return operation()
+            except CONNECTION_ERRORS as exc:
+                last_exc = exc
+                logger.warning(
+                    "Plex connection failed during %s (attempt %d/%d): %s",
+                    action,
+                    attempt,
+                    PLEX_CONNECTION_RETRIES,
+                    exc,
+                )
+                self.reset_connection()
+                if attempt < PLEX_CONNECTION_RETRIES:
+                    delay = PLEX_CONNECTION_RETRY_DELAY_SEC * attempt
+                    logger.info("Retrying %s in %.0fs", action, delay)
+                    time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
     def verify_connection(self) -> None:
         try:
-            PlexServer(self.plex_url, self.plex_token, timeout=10)
-            self._machine_id = self._client.get_machine_identifier(self.plex_url)
+            machine_id = self._with_connection_retry(
+                "startup machineId lookup",
+                lambda: self._resolve_machine_id(),
+            )
             logger.info(
-                "Plex server reachable at %s (machineId=%s)",
+                "Plex server configured at %s (machineId=%s)",
                 self.plex_url,
-                self._machine_id,
+                machine_id,
             )
         except Exception as exc:
-            logger.warning("Could not reach Plex server at %s: %s", self.plex_url, exc)
+            logger.warning(
+                "Could not resolve Plex server at %s: %s (will retry on next webhook)",
+                self.plex_url,
+                exc,
+            )
 
         try:
             account = self._client.get_account()
@@ -79,15 +115,18 @@ class PlexWatchlistService:
             self._client.ping_token()
         except Exception as exc:
             logger.error("Plex account authentication failed: %s", exc)
+            return
 
         if self.user_tokens:
             logger.info("Loaded %d per-user Plex token(s) from configuration", len(self.user_tokens))
 
         try:
-            users = self._refresh_server_users()
+            users = self._with_connection_retry("startup user discovery", self._refresh_server_users)
             logger.info("Found %d Plex user(s) with access to this server", len(users))
             for user in users:
-                if self._client.get_myplex_account(user) is not None:
+                if user.source in ("admin", "home"):
+                    access = "plexapi (read+write)"
+                elif self._shared_user_has_token(user):
                     access = "plexapi (read+write)"
                 elif user.uuid:
                     access = "graphql (read-only)"
@@ -95,11 +134,20 @@ class PlexWatchlistService:
                     access = "no access"
                 logger.info("  - %s (%s, %s)", user.name, user.source, access)
         except Exception as exc:
-            logger.error("Failed to enumerate Plex server users: %s", exc)
+            logger.warning("User discovery failed at startup: %s (will retry on next webhook)", exc)
+
+    @staticmethod
+    def _shared_user_has_token(user: ServerUser) -> bool:
+        return user.source == "shared" and bool(user.token)
+
+    def _resolve_machine_id(self) -> str:
+        machine_id = self._client.get_machine_identifier(self.plex_url)
+        self._machine_id = machine_id
+        return machine_id
 
     def _get_machine_id(self) -> str:
         if self._machine_id is None:
-            self._machine_id = self._client.get_machine_identifier(self.plex_url)
+            return self._with_connection_retry("machineId lookup", self._resolve_machine_id)
         return self._machine_id
 
     def _refresh_server_users(self) -> list[ServerUser]:
@@ -121,7 +169,7 @@ class PlexWatchlistService:
                 )
                 return cached_users
 
-        return self._refresh_server_users()
+        return self._with_connection_retry("user discovery", self._refresh_server_users)
 
     def list_server_users(self) -> list[ServerUser]:
         """Return all Plex users with access to the configured server."""
@@ -229,11 +277,14 @@ class PlexWatchlistService:
             logger.warning("Skipping watchlist cleanup: no TMDB, IMDb ID or title in webhook payload")
             return 0
 
-        return self._remove_from_all_watchlists(
-            libtype="movie",
-            title=title or "movie",
-            tmdb_id=tmdb_id,
-            imdb_id=imdb_id,
+        return self._with_connection_retry(
+            f"movie watchlist cleanup for '{title or 'movie'}'",
+            lambda: self._remove_from_all_watchlists(
+                libtype="movie",
+                title=title or "movie",
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+            ),
         )
 
     def remove_show_from_all_watchlists(
@@ -251,12 +302,15 @@ class PlexWatchlistService:
             )
             return 0
 
-        return self._remove_from_all_watchlists(
-            libtype="show",
-            title=title or "series",
-            tvdb_id=tvdb_id,
-            tmdb_id=tmdb_id,
-            imdb_id=imdb_id,
+        return self._with_connection_retry(
+            f"show watchlist cleanup for '{title or 'series'}'",
+            lambda: self._remove_from_all_watchlists(
+                libtype="show",
+                title=title or "series",
+                tvdb_id=tvdb_id,
+                tmdb_id=tmdb_id,
+                imdb_id=imdb_id,
+            ),
         )
 
     def _remove_from_all_watchlists(

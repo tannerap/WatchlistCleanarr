@@ -8,6 +8,7 @@ import uuid as uuid_lib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from plexapi.exceptions import BadRequest
@@ -23,6 +24,16 @@ WATCHLIST_REST_PAGE_SIZE = 100
 CLIENT_IDENTIFIER = "watchlist-cleanarr"
 HOME_USER_SWITCH_RETRIES = 3
 HOME_USER_SWITCH_RETRY_DELAY_SEC = 2.0
+PLEX_CONNECTION_RETRIES = 3
+PLEX_CONNECTION_RETRY_DELAY_SEC = 2.0
+
+CONNECTION_ERRORS = (
+    requests.ConnectionError,
+    requests.Timeout,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+)
 
 WATCHLIST_GRAPHQL = """
 query GetWatchlistHub($uuid: ID!, $first: PaginationInt!, $after: String) {
@@ -108,7 +119,18 @@ class PlexApiClient:
         response.raise_for_status()
         return response.json()["user"]
 
-    def get_machine_identifier(self, plex_url: str) -> str:
+    def reset_session(self) -> None:
+        """Drop cached HTTP state so the next Plex API call opens a fresh connection."""
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        self._session = requests.Session()
+        self._session.headers.update(self._default_headers())
+        self._admin_account = None
+        self._home_user_token_cache.clear()
+
+    def _get_machine_identifier_local(self, plex_url: str) -> str:
         from plexapi.server import PlexServer
 
         server = PlexServer(plex_url.rstrip("/"), self.token, timeout=self.timeout)
@@ -116,6 +138,69 @@ class PlexApiClient:
         if not machine_id:
             raise ValueError("Plex server response did not include machineIdentifier")
         return machine_id
+
+    def get_machine_identifier_from_plex_tv(self, plex_url: str | None = None) -> str | None:
+        """Resolve the owned server's machineId via plex.tv when the local URL is unreachable."""
+        response = self._session.get(
+            f"{PLEX_TV_BASE}/api/v2/resources",
+            params={"includeHttps": "1"},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        resources = response.json()
+        if not isinstance(resources, list):
+            return None
+
+        servers = [
+            resource
+            for resource in resources
+            if "server" in (resource.get("provides") or "") and resource.get("owned")
+        ]
+        if not servers:
+            return None
+
+        if plex_url:
+            parsed = urlparse(plex_url.rstrip("/"))
+            target_host = (parsed.hostname or "").lower()
+            target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            for resource in servers:
+                for connection in resource.get("connections") or []:
+                    address = (connection.get("address") or "").lower()
+                    port = connection.get("port")
+                    if address == target_host and port == target_port:
+                        machine_id = resource.get("clientIdentifier")
+                        if machine_id:
+                            return machine_id
+
+        machine_id = servers[0].get("clientIdentifier")
+        return machine_id or None
+
+    def get_machine_identifier(self, plex_url: str) -> str:
+        errors: list[str] = []
+        try:
+            return self._get_machine_identifier_local(plex_url)
+        except CONNECTION_ERRORS as exc:
+            errors.append(f"local Plex at {plex_url}: {exc}")
+        except Exception as exc:
+            errors.append(f"local Plex at {plex_url}: {exc}")
+
+        try:
+            machine_id = self.get_machine_identifier_from_plex_tv(plex_url)
+        except Exception as exc:
+            errors.append(f"plex.tv resources: {exc}")
+            machine_id = None
+
+        if machine_id:
+            logger.info(
+                "Resolved Plex machineId via plex.tv because local server at %s is unreachable",
+                plex_url,
+            )
+            return machine_id
+
+        raise ConnectionError(
+            "Could not resolve Plex machineId. "
+            + ("; ".join(errors) if errors else "no owned server found on plex.tv")
+        )
 
     def discover_server_users(
         self,
