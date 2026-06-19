@@ -95,13 +95,13 @@ class PlexWatchlistService:
                 lambda: self._resolve_machine_id(),
             )
             logger.info(
-                "Plex server configured at %s (machineId=%s)",
+                "Plex server reachable at %s (machineId=%s)",
                 self.plex_url,
                 machine_id,
             )
         except Exception as exc:
             logger.warning(
-                "Could not resolve Plex server at %s: %s (will retry on next webhook)",
+                "Could not reach Plex server at %s: %s (will retry on next webhook)",
                 self.plex_url,
                 exc,
             )
