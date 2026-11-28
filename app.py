@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from flask import Flask, request
 
 from auth import get_expected_api_key, is_authorized
-from background_tasks import submit_watchlist_cleanup
+from background_tasks import build_dedupe_key, submit_watchlist_cleanup
 from config_store import init_config
 from plex_watchlist import (
     RADARR_FILE_DELETE_EVENTS,
@@ -128,19 +128,20 @@ def radarr_webhook() -> tuple[dict, int]:
         imdb_id,
     )
 
-    submit_watchlist_cleanup(
+    queued = submit_watchlist_cleanup(
         "radarr movie cleanup",
         get_plex_service().remove_movie_from_all_watchlists,
+        dedupe_key=build_dedupe_key("radarr", tmdb_id=tmdb_id, imdb_id=imdb_id, title=title),
         tmdb_id=tmdb_id,
         imdb_id=imdb_id,
         title=title,
     )
 
     return {
-        "status": "accepted",
+        "status": "accepted" if queued else "deduplicated",
         "eventType": event_type,
         "title": title,
-        "message": "Watchlist cleanup queued",
+        "message": "Watchlist cleanup queued" if queued else "Duplicate webhook ignored",
     }, 200
 
 
@@ -201,9 +202,16 @@ def sonarr_webhook() -> tuple[dict, int]:
         imdb_id,
     )
 
-    submit_watchlist_cleanup(
+    queued = submit_watchlist_cleanup(
         "sonarr show cleanup",
         get_plex_service().remove_show_from_all_watchlists,
+        dedupe_key=build_dedupe_key(
+            "sonarr",
+            tvdb_id=tvdb_id,
+            tmdb_id=tmdb_id,
+            imdb_id=imdb_id,
+            title=title,
+        ),
         tvdb_id=tvdb_id,
         tmdb_id=tmdb_id,
         imdb_id=imdb_id,
@@ -211,10 +219,10 @@ def sonarr_webhook() -> tuple[dict, int]:
     )
 
     return {
-        "status": "accepted",
+        "status": "accepted" if queued else "deduplicated",
         "eventType": event_type,
         "title": title,
-        "message": "Watchlist cleanup queued",
+        "message": "Watchlist cleanup queued" if queued else "Duplicate webhook ignored",
     }, 200
 
 

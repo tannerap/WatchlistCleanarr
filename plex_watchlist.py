@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
@@ -16,6 +17,11 @@ logger = logging.getLogger(__name__)
 
 PLEX_CONNECTION_RETRIES = 3
 PLEX_CONNECTION_RETRY_DELAY_SEC = 2.0
+# Transient DNS/network blips against metadata.provider.plex.tv
+WATCHLIST_FETCH_RETRIES = 3
+WATCHLIST_FETCH_BACKOFF_SEC = (2.0, 4.0, 8.0)
+# Shrink the Radarr-delete → Seerr-resync race by checking users concurrently
+WATCHLIST_USER_WORKERS = 6
 
 RADARR_DELETE_EVENTS = {"MovieDelete", "MovieDeleted", "movieDelete", "movieDeleted"}
 RADARR_FILE_DELETE_EVENTS = {
@@ -322,24 +328,39 @@ class PlexWatchlistService:
         tmdb_id: int | None = None,
         imdb_id: str | None = None,
     ) -> int:
+        users = self._get_server_users()
+        if not users:
+            return 0
+
         removed_count = 0
-        for user in self._get_server_users():
-            try:
-                removed_count += self._remove_from_user_watchlist(
+        workers = min(WATCHLIST_USER_WORKERS, len(users))
+        with ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="watchlist-user",
+        ) as pool:
+            futures = {
+                pool.submit(
+                    self._remove_from_user_watchlist,
                     user,
                     libtype=libtype,
                     tvdb_id=tvdb_id,
                     tmdb_id=tmdb_id,
                     imdb_id=imdb_id,
                     title=title,
-                )
-            except Exception as exc:
-                logger.error(
-                    "Unexpected error while processing watchlist for '%s': %s",
-                    user.name,
-                    exc,
-                    exc_info=True,
-                )
+                ): user
+                for user in users
+            }
+            for future in as_completed(futures):
+                user = futures[future]
+                try:
+                    removed_count += future.result()
+                except Exception as exc:
+                    logger.error(
+                        "Unexpected error while processing watchlist for '%s': %s",
+                        user.name,
+                        exc,
+                        exc_info=True,
+                    )
         return removed_count
 
     def _remove_from_user_watchlist(
@@ -373,7 +394,7 @@ class PlexWatchlistService:
             return 0
 
         try:
-            watchlist = self._client.fetch_watchlist_items(user, libtype)
+            watchlist = self._fetch_watchlist_items_with_retry(user, libtype)
         except requests.RequestException as exc:
             logger.error("Failed to fetch watchlist for '%s': %s", user.name, exc)
             return 0
@@ -402,6 +423,12 @@ class PlexWatchlistService:
         )
         return 0
 
+    def _fetch_watchlist_items_with_retry(self, user: ServerUser, libtype: str):
+        return _retry_transient(
+            action=f"watchlist fetch for '{user.name}'",
+            operation=lambda: self._client.fetch_watchlist_items(user, libtype),
+        )
+
     def _remove_via_plexapi(
         self,
         account,
@@ -414,7 +441,10 @@ class PlexWatchlistService:
         title: str,
     ) -> int:
         try:
-            plex_items = self._client.fetch_plexapi_watchlist(account, libtype)
+            plex_items = _retry_transient(
+                action=f"plexapi watchlist fetch for '{user_name}'",
+                operation=lambda: self._client.fetch_plexapi_watchlist(account, libtype),
+            )
         except Exception as exc:
             logger.error("Failed to fetch watchlist for '%s' via plexapi: %s", user_name, exc)
             return 0
@@ -453,6 +483,52 @@ class PlexWatchlistService:
                     user_name,
                 )
         return removed
+
+
+def _is_transient_watchlist_error(exc: BaseException) -> bool:
+    if isinstance(exc, CONNECTION_ERRORS):
+        return True
+    if isinstance(exc, requests.RequestException):
+        return True
+    # plexapi occasionally wraps urllib3/requests failures
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "nameresolutionerror",
+            "temporary failure in name resolution",
+            "max retries exceeded",
+            "connection aborted",
+            "connection reset",
+            "timed out",
+        )
+    )
+
+
+def _retry_transient(action: str, operation):
+    """Retry transient DNS/network failures with exponential backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(1, WATCHLIST_FETCH_RETRIES + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            if not _is_transient_watchlist_error(exc):
+                raise
+            last_exc = exc
+            if attempt >= WATCHLIST_FETCH_RETRIES:
+                break
+            delay = WATCHLIST_FETCH_BACKOFF_SEC[min(attempt - 1, len(WATCHLIST_FETCH_BACKOFF_SEC) - 1)]
+            logger.warning(
+                "%s failed (attempt %d/%d): %s; retrying in %.0fs",
+                action,
+                attempt,
+                WATCHLIST_FETCH_RETRIES,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _match_user_identifier(users: list[ServerUser], identifier: str) -> ServerUser | None:
